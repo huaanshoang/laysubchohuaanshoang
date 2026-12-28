@@ -181,14 +181,36 @@ def install_argos(source, target):
 
 
 def by_argos(texts, source, target, bar):
-    from argostranslate.translate import translate as argos_translate
+    """Gọi thẳng mô hình của Argos, bỏ qua bước tách câu (Stanza) gây lỗi với PyTorch mới."""
+    import ctranslate2
+    import argostranslate.package as package
 
     bar.progress(0.0, "Đang chuẩn bị Argos (lần đầu phải tải gói ngôn ngữ)...")
     install_argos(source, target)
-    result = []
-    for i, text in enumerate(texts, 1):
-        result.append(argos_translate(text, source, target))
-        bar.progress(i / len(texts), "Đang dịch trên máy bằng Argos...")
+    models = {(p.from_code, p.to_code): p for p in package.get_installed_packages()}
+    pairs = [(source, target)] if (source, target) in models else [(source, "en"), ("en", target)]
+    pairs = [x for x in pairs if x[0] != x[1]]
+
+    result = list(texts)
+    for step, pair in enumerate(pairs):
+        pkg = models[pair]
+        model = ctranslate2.Translator(str(pkg.package_path / "model"), device="cpu")
+        prefix = pkg.target_prefix
+        for i in range(0, len(result), 32):  # mỗi lần 32 dòng phụ đề
+            tokens = [pkg.tokenizer.encode(t) for t in result[i:i + 32]]
+            outputs = model.translate_batch(
+                tokens,
+                target_prefix=[[prefix]] * len(tokens) if prefix else None,
+                replace_unknowns=True,
+                beam_size=4,
+            )
+            for j, out in enumerate(outputs):
+                line = pkg.tokenizer.decode(out.hypotheses[0])
+                if prefix and line.startswith(prefix):
+                    line = line[len(prefix):]
+                result[i + j] = line.strip()
+            done = (step + min(i + 32, len(result)) / len(result)) / len(pairs)
+            bar.progress(done, "Đang dịch trên máy bằng Argos...")
     return result
 
 
