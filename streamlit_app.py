@@ -39,6 +39,7 @@ def clean(items):
     result = []
     for start, text in items:
         text = html.unescape(re.sub(r"<[^>]+>", "", text))
+        text = re.sub(r">{2,}", " ", text)  # bỏ dấu >> báo đổi người nói
         text = " ".join(text.split())
         if text:
             result.append({"start": round(float(start), 2), "text": text})
@@ -310,4 +311,5 @@ if "file" in st.session_state:
     name, content = st.session_state["file"]
     st.download_button(f"Tải {name} về máy", content, name, "application/json")
     st.json(content, expanded=False)
-    
+
+
