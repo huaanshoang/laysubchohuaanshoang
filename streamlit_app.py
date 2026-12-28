@@ -1,280 +1,291 @@
-import hashlib
+import base64
+import html
 import json
-import random
-import xml.etree.ElementTree as ET
-from pathlib import Path
+import re
+import tempfile
+import time
+from urllib.parse import parse_qs, urlparse
 
 import requests
 import streamlit as st
-
-import ai
-from captions import fetch_captions
-from player import build_html
-from vocab import build_vocab_html
-
-POSTER = "https://i.ytimg.com/vi_webp/SyJlbqiZABQ/hq720.webp"
-HAS_IFRAME = hasattr(st, "iframe")      # st.iframe có từ Streamlit 1.56; bản cũ dùng components.html
+import yt_dlp
+from deep_translator import GoogleTranslator
+from deep_translator.exceptions import TooManyRequests
+from youtube_transcript_api import YouTubeTranscriptApi
 
 
-def render_html(html: str, height):
-    """Nhúng HTML vào iframe. Bản mới: st.iframe (height="content" = tự co theo nội dung). Bản cũ: components.html."""
-    if HAS_IFRAME:
-        st.iframe(html, height=height)
+def get_video_id(url):
+    url = url.strip()
+    if re.fullmatch(r"[\w-]{11}", url):
+        return url
+    u = urlparse(url if "://" in url else "https://" + url)
+    host = (u.hostname or "").lower()
+    parts = u.path.strip("/").split("/")
+    vid = ""
+    if host == "youtu.be":
+        vid = parts[0]
+    elif host == "youtube.com" or host.endswith((".youtube.com", "youtube-nocookie.com")):
+        if parts[0] in ("shorts", "embed", "live", "v") and len(parts) > 1:
+            vid = parts[1]
+        else:
+            vid = parse_qs(u.query).get("v", [""])[0]
+    if not re.fullmatch(r"[\w-]{11}", vid):
+        raise ValueError("Link YouTube không hợp lệ.")
+    return vid
+
+
+def clean(items):
+    """items: các cặp (start, text). Bỏ thẻ định dạng và dòng trống."""
+    result = []
+    for start, text in items:
+        text = html.unescape(re.sub(r"<[^>]+>", "", text))
+        text = " ".join(text.split())
+        if text:
+            result.append({"start": round(float(start), 2), "text": text})
+    return result
+
+
+# Cách 1: youtube-transcript-api
+def by_transcript_api(vid):
+    items = list(YouTubeTranscriptApi().list(vid))
+    if not items:
+        raise RuntimeError("Video không có phụ đề")
+    base = lambda t: t.language_code.split("-")[0]
+    # Phụ đề tự động cho biết ngôn ngữ nói trong video
+    auto = [t for t in items if t.is_generated]
+    if auto:
+        lang = base(auto[0])
     else:
-        import streamlit.components.v1 as components
-        components.html(html, height=height if isinstance(height, int) else 780)
-HERE = Path(__file__).parent
-
-st.set_page_config(page_title="Learn En through YT & AI", page_icon="🎧", layout="centered",
-                   initial_sidebar_state="expanded")
-st.markdown("<style>.block-container{padding-top:1.2rem;padding-bottom:2rem}h1{font-size:1.5rem!important}</style>",
-            unsafe_allow_html=True)
-st.title("📚 Học tiếng Anh qua Youtube & AI")
+        codes = [base(t) for t in items]
+        lang = next((c for c in ("en", "vi") if c in codes), codes[0])
+    chosen = sorted((t for t in items if base(t) == lang), key=lambda t: t.is_generated)[0]
+    return clean((x.start, x.text) for x in chosen.fetch()), lang
 
 
-def secret(name: str) -> str:
+# Cách 2: yt-dlp
+def by_ytdlp(vid):
+    opts = {"skip_download": True, "quiet": True, "ignore_no_formats_error": True}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+        manual = info.get("subtitles") or {}
+        auto = info.get("automatic_captions") or {}
+        orig = next((k for k in auto if k.endswith("-orig")), "")
+        lang = (orig or info.get("language") or "").split("-")[0]
+        if not lang:
+            codes = [k.split("-")[0] for k in manual if k != "live_chat"]
+            lang = next((c for c in ("en", "vi") if c in codes), codes[0] if codes else "")
+        keys = [(manual, k) for k in manual if k.split("-")[0] == lang]
+        keys += [(auto, k) for k in (orig, lang) if k in auto]
+        for tracks, key in keys:
+            for f in tracks[key]:
+                if f.get("ext") != "json3" or "tlang=" in f.get("url", ""):
+                    continue
+                data = json.loads(ydl.urlopen(f["url"]).read())
+                subs = clean(
+                    (e.get("tStartMs", 0) / 1000,
+                     "".join(x.get("utf8", "") for x in e.get("segs", [])))
+                    for e in data.get("events", [])
+                )
+                if subs:
+                    return subs, lang
+    raise RuntimeError("Không tìm thấy phụ đề gốc")
+
+
+# Cách 3: tải âm thanh rồi nhận dạng bằng Whisper (chạy trên máy)
+def by_whisper(vid, model_size):
+    from faster_whisper import WhisperModel
+
+    with tempfile.TemporaryDirectory() as tmp:
+        opts = {"format": "bestaudio/best", "outtmpl": f"{tmp}/audio.%(ext)s", "quiet": True}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}")
+            path = ydl.prepare_filename(info)
+        model = WhisperModel(model_size, device="cpu", compute_type="int8")
+        segments, meta = model.transcribe(path, vad_filter=True)
+        return clean((x.start, x.text) for x in segments), meta.language
+
+
+def get_subtitles(vid, use_whisper, model_size, log):
+    methods = [("youtube-transcript-api", by_transcript_api), ("yt-dlp", by_ytdlp)]
+    if use_whisper:
+        methods.append(("Whisper", lambda v: by_whisper(v, model_size)))
+    errors = []
+    for name, func in methods:
+        log(f"Đang thử {name}...")
+        try:
+            subs, lang = func(vid)
+            if subs:
+                return subs, lang, name
+            errors.append(f"{name}: phụ đề rỗng")
+        except Exception as e:
+            errors.append(f"{name}: {str(e).strip()[:250]}")
+    raise RuntimeError("Không lấy được phụ đề.\n\n- " + "\n- ".join(errors))
+
+
+def google_lines(translator, lines):
+    """Dịch một nhóm dòng bằng một yêu cầu, có giãn nhịp và thử lại khi bị chặn."""
+    for wait in (5, 15, None):
+        time.sleep(1)  # tối đa khoảng 1 yêu cầu mỗi giây
+        try:
+            out = (translator.translate("\n".join(lines)) or "").split("\n")
+            break
+        except TooManyRequests:
+            if wait is None:
+                raise
+            time.sleep(wait)
+    if len(out) == len(lines):
+        return out
+    if len(lines) == 1:
+        return [" ".join(out)]
+    half = len(lines) // 2  # lệch dòng: chia đôi thay vì gọi từng dòng
+    return google_lines(translator, lines[:half]) + google_lines(translator, lines[half:])
+
+
+def by_google(texts, source, target, bar):
+    translator = GoogleTranslator(source="auto", target=target)
+    batches, batch, size = [], [], 0
+    for text in texts:
+        if batch and size + len(text) > 4000:
+            batches.append(batch)
+            batch, size = [], 0
+        batch.append(text)
+        size += len(text) + 1
+    if batch:
+        batches.append(batch)
+    result = []
+    for i, batch in enumerate(batches, 1):
+        result += google_lines(translator, batch)
+        bar.progress(i / len(batches), "Đang dịch bằng Google...")
+    return result
+
+
+def install_argos(source, target):
+    """Tải gói ngôn ngữ (chỉ lần đầu). Cặp không có sẵn thì đi vòng qua tiếng Anh."""
+    import argostranslate.package as package
+
+    installed = {(p.from_code, p.to_code) for p in package.get_installed_packages()}
+    if (source, target) in installed:
+        return
+    package.update_package_index()
+    available = {(p.from_code, p.to_code): p for p in package.get_available_packages()}
+    if (source, target) in available:
+        pairs = [(source, target)]
+    else:
+        pairs = [x for x in ((source, "en"), ("en", target)) if x[0] != x[1]]
+    for pair in pairs:
+        if pair in installed:
+            continue
+        if pair not in available:
+            raise RuntimeError(f"Argos không hỗ trợ cặp {pair[0]} → {pair[1]}")
+        package.install_from_path(available[pair].download())
+
+
+def by_argos(texts, source, target, bar):
+    from argostranslate.translate import translate as argos_translate
+
+    bar.progress(0.0, "Đang chuẩn bị Argos (lần đầu phải tải gói ngôn ngữ)...")
+    install_argos(source, target)
+    result = []
+    for i, text in enumerate(texts, 1):
+        result.append(argos_translate(text, source, target))
+        bar.progress(i / len(texts), "Đang dịch trên máy bằng Argos...")
+    return result
+
+
+def translate(subs, source, target, engine):
+    texts = [x["text"] for x in subs]
+    bar = st.progress(0.0, "Đang dịch...")
+    if source == target:
+        result = texts
+    elif engine == "Argos (trên máy)":
+        result = by_argos(texts, source, target, bar)
+    else:
+        try:
+            result = by_google(texts, source, target, bar)
+        except Exception as e:
+            if engine == "Google":
+                raise
+            st.warning(f"Google Dịch lỗi, chuyển sang Argos. ({str(e)[:150]})")
+            result = by_argos(texts, source, target, bar)
+    for item, line in zip(subs, result):
+        item["textdich"] = (line or item["text"]).strip()
+
+
+def upload_github(repo, token, branch, path, content):
+    url = f"https://api.github.com/repos/{repo}/contents/{path}"
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+    params = {"ref": branch} if branch else {}
+    old = requests.get(url, headers=headers, params=params, timeout=30)
+    if old.status_code not in (200, 404):
+        raise RuntimeError(f"GitHub {old.status_code}: {old.json().get('message')}")
+    body = {
+        "message": f"Cập nhật {path}",
+        "content": base64.b64encode(content.encode("utf-8")).decode(),
+    }
+    if branch:
+        body["branch"] = branch
+    if old.status_code == 200:  # file đã có: cần sha để ghi đè
+        body["sha"] = old.json()["sha"]
+    r = requests.put(url, headers=headers, json=body, timeout=60)
+    if r.status_code not in (200, 201):
+        hint = " (kiểm tra tên repo, nhánh và quyền của token)" if r.status_code in (401, 403, 404) else ""
+        raise RuntimeError(f"Tải lên GitHub lỗi {r.status_code}: {r.json().get('message')}{hint}")
+    return r.json()["content"]["html_url"]
+
+
+def secret(name):
     try:
-        return str(st.secrets.get(name, "") or "")
-    except Exception:          # chưa có file secrets
+        return st.secrets.get(name, "")
+    except Exception:
         return ""
 
 
-@st.cache_data
-def load_channels():
-    return json.loads((HERE / "kenh_yt.json").read_text(encoding="utf-8"))
+st.set_page_config(page_title="Phụ đề YouTube")
+st.title("Lấy phụ đề YouTube và lưu lên GitHub")
 
-
-@st.cache_data(ttl=600, show_spinner=False)
-def latest_videos(channel_id: str, api_key: str):
-    """5 video mới nhất: RSS của YouTube, dự phòng YouTube Data API nếu có khóa."""
-    errs = []
-    try:
-        r = requests.get("https://www.youtube.com/feeds/videos.xml", params={"channel_id": channel_id},
-                         headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-        r.raise_for_status()
-        ns = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
-        vids = [{"id": e.find("yt:videoId", ns).text, "title": e.find("a:title", ns).text}
-                for e in ET.fromstring(r.content).findall("a:entry", ns)[:5]]
-        if vids:
-            return vids
-        errs.append("RSS: không có video")
-    except Exception as e:
-        errs.append(f"RSS: {e}")
-    if api_key:
-        try:
-            r = requests.get("https://www.googleapis.com/youtube/v3/playlistItems", timeout=15, params={
-                "part": "snippet", "maxResults": 5, "playlistId": "UU" + channel_id[2:], "key": api_key})
-            r.raise_for_status()
-            return [{"id": i["snippet"]["resourceId"]["videoId"], "title": i["snippet"]["title"]}
-                    for i in r.json()["items"]]
-        except Exception as e:
-            errs.append(f"API: {e}")
-    raise RuntimeError(" | ".join(errs))
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def get_captions(video_id: str, proxy_url: str, cookies: str):
-    return fetch_captions(video_id, proxy_url, cookies)
-
-
-# --- AI -----------------------------------------------------------------------
-QUALITY_TASKS = {"quiz", "speak"}      # việc cần chất lượng: có thể dùng nhà cung cấp/model riêng
-LABELS = {"groq": "Groq", "claude": "Claude"}
-
-
-def ai_settings(task: str):
-    prov, model = (secret("AI_PROVIDER") or "groq").lower(), secret("AI_MODEL")
-    if task in QUALITY_TASKS and secret("AI_QUALITY_PROVIDER"):
-        prov, model = secret("AI_QUALITY_PROVIDER").lower(), secret("AI_QUALITY_MODEL")
-    key = secret("ANTHROPIC_API_KEY" if prov == "claude" else "GROQ_API_KEY")
-    return prov, model or ai.DEFAULT_MODELS.get(prov, ""), key
-
-
-def ai_limit() -> int:
-    try:
-        return int(secret("AI_MAX_CALLS") or 40)
-    except ValueError:
-        return 40
-
-
-def spend_call():
-    used, limit = st.session_state.get("ai_calls", 0), ai_limit()
-    if used >= limit:
-        raise ai.AIError(f"Đã dùng hết {limit} lượt AI trong phiên này. Tải lại trang để đặt lại.")
-    st.session_state["ai_calls"] = used + 1
-
-
-def run_ai(task, messages, system, max_tokens=900):
-    """Gọi AI; lỗi thì hiện thông báo và trả về None."""
-    try:
-        spend_call()
-        prov, model, key = ai_settings(task)
-        return ai.chat(prov, model, key, messages, system, max_tokens)
-    except Exception as e:
-        st.error(f"Lỗi AI: {e}")
-        return None
-
-
-def ai_gate() -> bool:
-    pw = secret("APP_PASSWORD")
-    if not pw or st.session_state.get("authed"):
-        return True
-    p = st.text_input("Mật khẩu để dùng AI", type="password", key="pw_in")
-    if p and p == pw:
-        st.session_state["authed"] = True
-        st.rerun(scope="fragment")
-    elif p:
-        st.error("Sai mật khẩu")
-    return False
-
-
-def fmt(s: float) -> str:
-    return f"{int(s // 60)}:{int(s % 60):02d}"
-
-
-@st.fragment
-def ai_panel(video_id: str, title: str, lines: list):
-    """Các nút học với AI. Chạy trong fragment nên bấm nút không làm khung video tải lại."""
-    if not lines:
-        st.info("Video này chưa có phụ đề nên chưa dùng được các nút AI.")
-        return
-    if not ai_gate():
-        return
-    S = st.session_state.setdefault(f"ai_{video_id}", {})
-    system = ai.system_with_transcript(title, ai.clip_transcript(lines))
-    mode = st.segmented_control("Chế độ học", ["Tóm tắt", "Tập nói", "Hỏi AI", "AI hỏi"],
-                                key=f"mode_{video_id}", label_visibility="collapsed")
-    prov, model, _ = ai_settings("chat")
-    st.caption(f"{LABELS.get(prov, prov)} · {model} · còn {ai_limit() - st.session_state.get('ai_calls', 0)} lượt")
-
-    if mode == "Tóm tắt":
-        if st.button("Tạo tóm tắt", key=f"sum_{video_id}"):
-            with st.spinner("AI đang đọc phụ đề…"):
-                r = run_ai("summary", [{"role": "user", "content": ai.SUMMARY_PROMPT}], system, 900)
-            if r:
-                S["summary"] = r
-        if S.get("summary"):
-            st.markdown(S["summary"])
-
-    elif mode == "Hỏi AI":
-        chat = S.setdefault("chat", [])
-        for m in chat:
-            with st.chat_message(m["role"]):
-                st.markdown(m["content"])
-        with st.form(f"ask_{video_id}", clear_on_submit=True):
-            q = st.text_input("Câu hỏi của bạn", placeholder="Ví dụ: cụm “carry on” trong video nghĩa là gì?")
-            sent = st.form_submit_button("Gửi")
-        if sent and q.strip():
-            chat.append({"role": "user", "content": q.strip()})
-            with st.spinner("AI đang trả lời…"):
-                a = run_ai("chat", chat[-9:], system, 800)   # 9 tin cuối luôn bắt đầu bằng tin của người học
-            if a:
-                chat.append({"role": "assistant", "content": a})
-                st.rerun(scope="fragment")
-            else:
-                chat.pop()
-
-    elif mode == "AI hỏi":
-        quiz = S.setdefault("quiz", {"q": None, "fb": None, "asked": []})
-        if st.button("Câu hỏi mới", key=f"newq_{video_id}"):
-            prev = "; ".join(quiz["asked"][-5:]) or "(chưa có)"
-            with st.spinner("AI đang đặt câu hỏi…"):
-                q = run_ai("quiz", [{"role": "user", "content": ai.QUIZ_PROMPT.format(prev=prev)}], system, 200)
-            if q:
-                quiz.update(q=q.strip(), fb=None)
-                quiz["asked"].append(q.strip())
-        if quiz["q"]:
-            st.markdown(f"**{quiz['q']}**")
-            with st.form(f"quizf_{video_id}"):
-                ans = st.text_area("Câu trả lời của bạn (tiếng Anh)", height=100)
-                ok = st.form_submit_button("Nộp bài")
-            if ok and ans.strip():
-                with st.spinner("AI đang chấm…"):
-                    fb = run_ai("quiz", [{"role": "user", "content": ai.QUIZ_FEEDBACK.format(q=quiz["q"], a=ans.strip())}],
-                                system, 700)
-                if fb:
-                    quiz["fb"] = fb
-            if quiz["fb"]:
-                st.markdown(quiz["fb"])
-
-    elif mode == "Tập nói":
-        cands = [i for i, l in enumerate(lines) if 4 <= len(l["text"].split()) <= 22]
-        if not cands:
-            st.info("Không có câu nào đủ dài để tập đọc.")
-            return
-        key = f"sp_{video_id}"
-        if st.button("🎲 Câu ngẫu nhiên", key=f"rnd_{video_id}"):
-            st.session_state[key] = random.choice(cands)
-        idx = st.selectbox("Chọn câu để đọc", cands, key=key,
-                           format_func=lambda i: f"{fmt(lines[i]['t'])}  {lines[i]['text']}")
-        target = lines[idx]["text"]
-        st.markdown(f"#### {target}")
-        audio = st.audio_input("Bấm mic, đọc câu trên rồi bấm dừng", key=f"rec_{video_id}_{idx}")
-        if audio is not None:
-            data = audio.getvalue()
-            cache = S.setdefault("speak", {})
-            h = hashlib.md5(data).hexdigest()
-            if h not in cache:
-                try:
-                    with st.spinner("Đang nhận giọng nói…"):
-                        spend_call()
-                        heard = ai.transcribe(secret("GROQ_API_KEY"), data)
-                    score, md, missed = ai.compare_words(target, heard)
-                    with st.spinner("AI đang nhận xét…"):
-                        fb = run_ai("speak", [{"role": "user", "content": ai.SPEAK_FEEDBACK.format(
-                            t=target, h=heard or "(không nghe được gì)", m=", ".join(missed) or "(không có)")}],
-                            ai.TUTOR, 600)
-                    cache[h] = {"heard": heard, "score": score, "md": md, "fb": fb}
-                except Exception as e:
-                    st.error(f"Lỗi: {e}")
-            r = cache.get(h)
-            if r:
-                st.metric("Độ khớp với câu gốc", f"{r['score']}%")
-                st.markdown("**Câu gốc** (đỏ = bị sót hoặc đọc khác): " + r["md"])
-                st.markdown("**Máy nghe được:** " + (r["heard"] or "—"))
-                if r["fb"]:
-                    st.markdown(r["fb"])
-    else:
-        st.caption("Chọn một chế độ ở trên: Tóm tắt, Tập nói, Hỏi AI hoặc AI hỏi.")
-
-
-# --- Thanh bên: chọn kênh + video --------------------------------------------------
 with st.sidebar:
-    st.header('🗣️ Learning English through Youtube & AI')
-    st.subheader("Chọn video:")
-    channels = load_channels()
-    channels = sorted(channels, key=lambda x: x['name'])
-    chan = st.selectbox(":red[Kênh Youtube]", channels, format_func=lambda c: f"{channels.index(c) + 1}🔸 {c['name']}", index=0)
-    vid = None
+    st.header("GitHub")
+    repo = st.text_input("Repo (chủ_sở_hữu/tên_repo)", secret("GITHUB_REPO")).strip()
+    token = st.text_input("Token", secret("GITHUB_TOKEN"), type="password").strip()
+    branch = st.text_input("Nhánh (trống = mặc định)", secret("GITHUB_BRANCH")).strip()
+    st.header("Whisper")
+    use_whisper = st.checkbox("Dùng Whisper nếu video không có phụ đề")
+    model_size = st.selectbox("Model", ["tiny", "base", "small", "medium"], index=2)
+
+query_url = st.query_params.get("url", "")  # trang index.html gửi link qua ?url=
+url = st.text_input("Link YouTube", query_url)
+AUTO = "Tự động (video tiếng Việt → Anh, còn lại → Việt)"
+choice = st.radio("Dịch sang", [AUTO, "Tiếng Việt", "Tiếng Anh"])
+engine = st.selectbox("Bộ dịch", ["Tự động (Google, lỗi thì Argos)", "Google", "Argos (trên máy)"])
+
+clicked = st.button("Lấy phụ đề và tải lên", type="primary")
+auto_run = bool(query_url) and st.session_state.get("done_url") != query_url
+if clicked or auto_run:
+    st.session_state["done_url"] = query_url  # chỉ tự chạy một lần cho mỗi link
     try:
-        vids = latest_videos(chan["id"], secret("YT_API_KEY"))
-        vid = st.selectbox(":blue[5 video mới nhất của kênh]", vids, format_func=lambda v: f"{vids.index(v) + 1}▫️ {v['title']}",
-                           index=None, placeholder="Chọn video…")
+        vid = get_video_id(url)
+        if not repo or not token:
+            raise ValueError("Chưa nhập repo hoặc token GitHub.")
+        with st.status("Đang xử lý...") as status:
+            subs, source, method = get_subtitles(vid, use_whisper, model_size, st.write)
+            st.write(f"Đã lấy {len(subs)} dòng ({source}) bằng {method}.")
+            if choice == AUTO:
+                target = "en" if source == "vi" else "vi"
+            else:
+                target = "vi" if choice == "Tiếng Việt" else "en"
+            translate(subs, source, target, engine)
+            content = json.dumps(subs, ensure_ascii=False, indent=4)
+            st.session_state["file"] = (f"{vid}.json", content)
+            st.write("Đang tải lên GitHub...")
+            link = upload_github(repo, token, branch, f"Sub/{vid}.json", content)
+            status.update(label="Xong", state="complete")
+        st.success("Đã hoàn thành")
+        st.markdown(f"[Xem file trên GitHub]({link})")
     except Exception as e:
-        st.error(f"Không tải được danh sách video: {e}")
+        st.error(f"Thất bại: {e}")
 
-# --- Màn hình chính ----------------------------------------------------------------
-if not vid:
-    st.image(POSTER)
-    st.info("Mở menu ≡ ở góc trên bên trái để chọn kênh và video.")
-else:
-    lines, label, msg = [], "", ""
-    with st.spinner("Đang tải phụ đề…"):
-        try:
-            lines, label = get_captions(vid["id"], secret("PROXY_URL"), secret("COOKIES"))
-        except Exception as e:
-            detail = str(e)
-            msg = "Không lấy được phụ đề.\n" + detail
-            if any(k in detail.lower() for k in ("sign in", "bot", "block", "rỗng", "429")):
-                msg += ("\n\nCó vẻ YouTube đang chặn IP của máy chủ này. Hãy chạy app trên máy tính nhà bạn, "
-                        "hoặc cấu hình PROXY_URL / COOKIES trong secrets.")
-    render_html(build_html(vid["id"], lines, label, msg, self_resize=not HAS_IFRAME),
-                "content" if HAS_IFRAME else 780)
-    if not lines and st.button("Thử lại lấy phụ đề", key=f"retry_{vid['id']}"):
-        st.rerun()                                   # lỗi không được lưu đệm nên bấm lại sẽ thử lại từ đầu
-
-    tab_ai, tab_vocab = st.tabs(["Học với AI", "Từ vựng"])
-    with tab_ai:
-        ai_panel(vid["id"], vid["title"], lines)
-    with tab_vocab:
-        render_html(build_vocab_html(), 470)
+if "file" in st.session_state:
+    name, content = st.session_state["file"]
+    st.download_button(f"Tải {name} về máy", content, name, "application/json")
+    st.json(content, expanded=False)
+    

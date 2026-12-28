@@ -1,4 +1,8 @@
-streamlit>=1.40
-yt-dlp
-youtube-transcript-api>=1.0.0
+streamlit
+youtube-transcript-api>=1.2
+yt-dlp[default]
 requests
+deep-translator
+argostranslate
+# Tùy chọn, chỉ cần khi dùng Whisper:
+faster-whisper
